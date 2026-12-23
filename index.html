@@ -21,6 +21,9 @@ h1{font-size:18px;color:#8fb3d9;margin:0 0 8px}
 .e{padding:2px 0;border-bottom:1px solid #1a242e}
 .b{color:#ff6b6b}.y{color:#ffd166}.o{color:#ff9f43}
 #raw{max-height:200px;overflow:auto;font-size:11px;color:#6f8193;white-space:pre-wrap}
+#hist{max-height:200px;overflow:auto;font-size:12px;color:#b8c7d6}
+#hist .h{padding:2px 0;border-bottom:1px solid #1a242e}
+#hist button{background:#1d2a36;color:#cfe;border:1px solid #2e3f4f;border-radius:4px;padding:1px 8px;font-size:11px;cursor:pointer}
 @media (max-width:600px){
   body{padding:10px}
   h1{font-size:16px}
@@ -40,6 +43,9 @@ h1{font-size:18px;color:#8fb3d9;margin:0 0 8px}
 </div></div>
 <div class="row">
   <div class="card"><h2>最新定位</h2><div id="pos" class="hint">等待数据…</div></div>
+</div>
+<div class="row">
+  <div class="card"><h2>位置历史 &nbsp; <button onclick="clearHist()">清除</button></h2><div id="hist" class="hint">暂无记录</div></div>
 </div>
 <div class="row">
   <div class="card"><h2>运行日志</h2><div id="logs" class="hint">等待数据…</div></div>
@@ -63,7 +69,47 @@ L.tileLayer('https://webrd0{s}.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scal
   subdomains: '1234', maxZoom: 18, attribution: '高德地图'
 }).addTo(map);
 let marker = null;
+let histLayer = L.layerGroup().addTo(map);
 L.control.attribution({prefix: ''}).addTo(map);
+
+let gpsHist = store.get('gpshist', []);
+function pad2(n) { return (n < 10 ? '0' : '') + n; }
+function nowStr() {
+  const d = new Date();
+  return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + ' ' +
+         pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
+}
+function renderHist() {
+  const box = document.getElementById('hist');
+  if (!gpsHist.length) { box.innerHTML = '<span class="hint">暂无记录</span>'; }
+  else {
+    box.innerHTML = gpsHist.map(function (p) {
+      return '<div class="h">' + p.t + ' &nbsp; ' + Number(p.lat).toFixed(6) + ', ' + Number(p.lon).toFixed(6) + '</div>';
+    }).join('');
+  }
+  histLayer.clearLayers();
+  const pts = gpsHist.slice().reverse().map(function (p) { return [p.lat, p.lon]; });
+  if (pts.length >= 2) L.polyline(pts, {color: '#4a9eff', weight: 2, opacity: .7}).addTo(histLayer);
+  pts.forEach(function (pt) {
+    L.circleMarker(pt, {radius: 4, color: '#4a9eff', fillColor: '#4a9eff', fillOpacity: .7}).addTo(histLayer);
+  });
+}
+function addHist(lat, lon, vb) {
+  const when = nowStr();
+  if (gpsHist.length &&
+      Math.abs(gpsHist[0].lat - lat) < 1e-7 && Math.abs(gpsHist[0].lon - lon) < 1e-7) {
+    gpsHist[0].t = when; gpsHist[0].vb = vb;          // 同一位置：只更新时间
+  } else {
+    gpsHist.unshift({ t: when, lat: lat, lon: lon, vb: vb });
+    if (gpsHist.length > 200) gpsHist.pop();
+  }
+  store.set('gpshist', gpsHist);
+  renderHist();
+}
+function clearHist() {
+  if (!confirm('清空位置历史？')) return;
+  gpsHist = []; store.set('gpshist', gpsHist); renderHist();
+}
 
 const store = {
   get(k, def) { try { const v = localStorage.getItem('bg_' + k); return v ? JSON.parse(v) : def; } catch (e) { return def; } },
@@ -118,6 +164,7 @@ function escapeHtml(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '
   }
   renderLogs(store.get('logs', null));
   renderEvts();
+  renderHist();
   const raw = store.get('raw', []);
   if (raw.length) document.getElementById('raw').textContent = raw.join('\n');
 })();
@@ -152,6 +199,7 @@ client.on('message', function (topic, payload) {
                   '  电压 ' + j.vb + 'V  (' + when + ')';
       store.set('gps', { ok: j.ok, lat: j.lat, lon: j.lon, vb: j.vb, time: when });
       setPos(j.lat, j.lon, txt);
+      if (j.ok) addHist(j.lat, j.lon, j.vb);
       addEvt(escapeHtml(txt), j.ok ? '' : 'y');
       return;
     }
