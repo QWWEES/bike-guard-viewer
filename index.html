@@ -72,6 +72,11 @@ let marker = null;
 let histLayer = L.layerGroup().addTo(map);
 L.control.attribution({prefix: ''}).addTo(map);
 
+const store = {
+  get(k, def) { try { const v = localStorage.getItem('bg_' + k); return v ? JSON.parse(v) : def; } catch (e) { return def; } },
+  set(k, v) { try { localStorage.setItem('bg_' + k, JSON.stringify(v)); } catch (e) {} }
+};
+
 let gpsHist = store.get('gpshist', []);
 function pad2(n) { return (n < 10 ? '0' : '') + n; }
 function nowStr() {
@@ -111,10 +116,7 @@ function clearHist() {
   gpsHist = []; store.set('gpshist', gpsHist); renderHist();
 }
 
-const store = {
-  get(k, def) { try { const v = localStorage.getItem('bg_' + k); return v ? JSON.parse(v) : def; } catch (e) { return def; } },
-  set(k, v) { try { localStorage.setItem('bg_' + k, JSON.stringify(v)); } catch (e) {} }
-};
+
 
 function setPos(lat, lon, txt) {
   document.getElementById('pos').textContent = txt;
