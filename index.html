@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>bike-guard 在线监控</title>
+<link rel="stylesheet" href="vendor/leaflet.css">
+<style>
+body{background:#0f141a;color:#d8e2ea;font:14px/1.6 -apple-system,Consolas,monospace;margin:0;padding:14px}
+h1{font-size:18px;color:#8fb3d9;margin:0 0 8px}
+#st{font-size:12px;color:#7c8b9c;margin-bottom:8px}
+#map{height:300px;border-radius:8px;margin-bottom:10px;background:#151c24}
+.row{display:flex;gap:12px;flex-wrap:wrap;margin-top:10px}
+.card{flex:1;min-width:260px;background:#141b22;border:1px solid #1e2a36;border-radius:8px;padding:10px}
+.card h2{font-size:13px;color:#7c8b9c;margin:0 0 6px;font-weight:normal}
+.hint{color:#5f7386;font-size:12px}
+#pos{font-size:15px;color:#5ad07a}
+#logs{max-height:260px;overflow:auto;white-space:pre-wrap;font-size:12px;color:#b8c7d6}
+#evts{max-height:260px;overflow:auto;font-size:12px}
+.e{padding:2px 0;border-bottom:1px solid #1a242e}
+.b{color:#ff6b6b}.y{color:#ffd166}.o{color:#ff9f43}
+#raw{max-height:200px;overflow:auto;font-size:11px;color:#6f8193;white-space:pre-wrap}
+@media (max-width:600px){
+  body{padding:10px}
+  h1{font-size:16px}
+  #map{height:240px}
+  .card{min-width:100%}
+  .row{gap:8px}
+}
+</style>
+</head>
+<body>
+<h1>bike-guard 在线监控</h1>
+<div id="st">连接 MQTT ...</div>
+<div style="position:relative">
+<div id="map"></div>
+<div id="mapmsg" style="position:absolute;left:10px;top:10px;z-index:500;background:rgba(15,20,26,.85);padding:4px 8px;border-radius:6px;font-size:12px;color:#ffd166">
+尚无定位（室内收不到卫星，地图不会移动）
+</div></div>
+<div class="row">
+  <div class="card"><h2>最新定位</h2><div id="pos" class="hint">等待数据…</div></div>
+</div>
+<div class="row">
+  <div class="card"><h2>运行日志</h2><div id="logs" class="hint">等待数据…</div></div>
+  <div class="card"><h2>事件</h2><div id="evts" class="hint">等待数据…</div></div>
+</div>
+<div class="row">
+  <div class="card"><h2>原始消息</h2><div id="raw" class="hint">等待数据…</div></div>
+</div>
+<div class="hint" style="margin-top:10px">
+页面只显示<b>打开页面之后</b>收到的消息（MQTT 公共服务器不保存历史）。<br>
+需要触发一次上报：ESP32 网页点 <b>GPSNOW 定位</b>，或等 30 分钟周期。<br>
+页面会把收到的内容存在浏览器本地，刷新后仍能看到。
+</div>
+
+<script src="vendor/leaflet.js"></script>
+<script src="vendor/mqtt.min.js"></script>
+<script>
+const TOPIC = 'bg2026/yhz/up';
+const map = L.map('map').setView([34.0, 108.0], 5);   // 默认看全国，有定位后自动放大
+L.tileLayer('https://webrd0{s}.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x={x}&y={y}&z={z}', {
+  subdomains: '1234', maxZoom: 18, attribution: '高德地图'
+}).addTo(map);
+let marker = null;
+L.control.attribution({prefix: ''}).addTo(map);
+
+const store = {
+  get(k, def) { try { const v = localStorage.getItem('bg_' + k); return v ? JSON.parse(v) : def; } catch (e) { return def; } },
+  set(k, v) { try { localStorage.setItem('bg_' + k, JSON.stringify(v)); } catch (e) {} }
+};
+
+function setPos(lat, lon, txt) {
+  document.getElementById('pos').textContent = txt;
+  if (lat === 0 && lon === 0) return;
+  const mm = document.getElementById('mapmsg');
+  if (mm) mm.style.display = 'none';
+  if (!marker) {
+    marker = L.circleMarker([lat, lon], {radius: 9, color: '#ff6b6b', fillColor: '#ff6b6b', fillOpacity: .8}).addTo(map);
+    map.setView([lat, lon], 16);
+  } else {
+    marker.setLatLng([lat, lon]);
+    map.panTo([lat, lon]);
+  }
+}
+
+let evts = store.get('evts', []);
+function renderEvts() {
+  const box = document.getElementById('evts');
+  if (!evts.length) { box.innerHTML = '<span class="hint">等待数据…</span>'; return; }
+  box.innerHTML = evts.map(function (e) { return '<div class="e ' + (e.c || '') + '">' + e.h + '</div>'; }).join('');
+}
+function addEvt(h, c) {
+  evts.unshift({ h: h, c: c || '' });
+  if (evts.length > 60) evts.pop();
+  store.set('evts', evts);
+  renderEvts();
+}
+
+function renderLogs(items) {
+  const box = document.getElementById('logs');
+  if (!items || !items.length) { box.innerHTML = '<span class="hint">等待数据…</span>'; return; }
+  box.innerHTML = items.map(function (it) {
+    return '<div>[' + it.t + 's] ' + escapeHtml(it.s) + '</div>';
+  }).join('');
+}
+function escapeHtml(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+
+// 恢复上次内容
+(function () {
+  const lastGps = store.get('gps', null);
+  if (lastGps) {
+    const txt = (lastGps.ok ? '✅ 定位 ' : '⚠️ 无定位 ') +
+      'lat ' + Number(lastGps.lat).toFixed(6) + '  lon ' + Number(lastGps.lon).toFixed(6) +
+      '  电压 ' + lastGps.vb + 'V  (' + lastGps.time + ')';
+    document.getElementById('pos').textContent = txt;
+    if (lastGps.ok) setPos(lastGps.lat, lastGps.lon, txt);
+  }
+  renderLogs(store.get('logs', null));
+  renderEvts();
+  const raw = store.get('raw', []);
+  if (raw.length) document.getElementById('raw').textContent = raw.join('\n');
+})();
+
+const rawLines = store.get('raw', []);
+function addRaw(t) {
+  rawLines.unshift(new Date().toLocaleTimeString() + '  ' + t);
+  if (rawLines.length > 40) rawLines.pop();
+  store.set('raw', rawLines);
+  document.getElementById('raw').textContent = rawLines.join('\n');
+}
+
+const client = mqtt.connect('wss://broker.emqx.io:8084/mqtt', {clientId: 'bg-view-' + Math.random().toString(16).slice(2, 8)});
+client.on('connect', function () {
+  document.getElementById('st').textContent = '已连接 broker.emqx.io，订阅 ' + TOPIC + ' · ' + new Date().toLocaleTimeString();
+  client.subscribe(TOPIC);
+});
+client.on('error', function (e) { document.getElementById('st').textContent = 'MQTT 错误: ' + e; });
+client.on('message', function (topic, payload) {
+  const text = payload.toString();
+  text.split(/\r?\n/).forEach(function (line) {
+    line = line.trim();
+    if (!line) return;
+    addRaw(line);
+    let j = null;
+    try { j = JSON.parse(line); } catch (e) {}
+    if (!j) { addEvt(escapeHtml(line)); return; }
+    if (j.t === 'GPS') {
+      const when = new Date().toLocaleTimeString();
+      const ok = j.ok ? '✅ 定位' : '⚠️ 无定位';
+      const txt = ok + '  lat ' + Number(j.lat).toFixed(6) + '  lon ' + Number(j.lon).toFixed(6) +
+                  '  电压 ' + j.vb + 'V  (' + when + ')';
+      store.set('gps', { ok: j.ok, lat: j.lat, lon: j.lon, vb: j.vb, time: when });
+      setPos(j.lat, j.lon, txt);
+      addEvt(escapeHtml(txt), j.ok ? '' : 'y');
+      return;
+    }
+    if (j.t === 'PING') return;   // 心跳，不刷事件列表
+    if (j.t === 'LOG' && Array.isArray(j.items)) {
+      store.set('logs', j.items);
+      renderLogs(j.items);
+      return;
+    }
+    let cls = '';
+    if (j.t === 'TILT' || j.t === 'TAMPER') cls = 'b';
+    else if (j.t === 'COLLISION') cls = 'y';
+    else if (j.t === 'MOVE') cls = 'o';
+    addEvt(escapeHtml(new Date().toLocaleTimeString() + '  ' + line), cls);
+  });
+});
+</script>
+</body>
+</html>
